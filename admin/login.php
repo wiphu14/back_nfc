@@ -52,7 +52,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $checkPassword = $db->query("SHOW COLUMNS FROM users LIKE 'password'")->rowCount() > 0;
             $checkIsActive = $db->query("SHOW COLUMNS FROM users LIKE 'is_active'")->rowCount() > 0;
 
-            // กำหนดชื่อคอลัมน์ที่จะใช้ (ลำดับความสำคัญ: password_hash > password)
+            // กำหนดชื่อคอลัมน์ที่จะใช้
             $passwordColumn = null;
             if ($checkPasswordHash) {
                 $passwordColumn = 'password_hash';
@@ -64,14 +64,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception('โครงสร้างฐานข้อมูลไม่ถูกต้อง');
             }
 
-            // สร้าง query
-            $selectColumns = "u.id, u.username, u.{$passwordColumn} as user_password, u.full_name, u.email, u.phone, u.role, u.status, u.organization_id";
+            // สร้าง query เพื่อดึงข้อมูลผู้ใช้และองค์กร
+            $selectColumns = "u.id, u.username, u.{$passwordColumn} as user_password, u.full_name, 
+                            u.email, u.phone, u.role, u.status, u.organization_id";
             
             if ($checkIsActive) {
                 $selectColumns .= ", u.is_active";
             }
 
-            $query = "SELECT {$selectColumns} FROM users u WHERE u.username = :username LIMIT 1";
+            // Join กับ organizations table
+            $query = "SELECT {$selectColumns},
+                      COALESCE(o.name, o.org_name, 'องค์กร') as organization_name
+                      FROM users u
+                      LEFT JOIN organizations o ON u.organization_id = o.id
+                      WHERE u.username = :username 
+                      LIMIT 1";
             
             $stmt = $db->prepare($query);
             $stmt->bindParam(':username', $username, PDO::PARAM_STR);
@@ -140,7 +147,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $_SESSION['admin_full_name'] = $user['full_name'];
                                 $_SESSION['admin_email'] = $user['email'] ?? null;
                                 $_SESSION['admin_role'] = $user['role'];
-                                $_SESSION['admin_organization_id'] = $user['organization_id'] ?? null;
+                                $_SESSION['admin_organization_id'] = $user['organization_id'] ?? 1;
+                                $_SESSION['admin_organization_name'] = $user['organization_name'] ?? 'องค์กร';
                                 $_SESSION['admin_login_time'] = time();
 
                                 // Update last login
@@ -154,7 +162,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                                 // Log activity
                                 try {
-                                    logActivity($db, $user['id'], 'ADMIN_LOGIN', null, null, 'Admin logged in successfully');
+                                    if (function_exists('logActivity')) {
+                                        logActivity($db, $user['id'], 'ADMIN_LOGIN', null, null, 'Admin logged in successfully');
+                                    }
                                 } catch (Exception $e) {
                                     // Silent fail
                                 }
