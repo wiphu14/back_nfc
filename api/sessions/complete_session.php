@@ -1,93 +1,179 @@
 <?php
 /**
- * Complete Event Session API
- * POST /api/sessions/complete_session.php
+ * Complete Inspection Session
+ * ✅ ปิดรอบการตรวจ
  */
 
-header('Content-Type: application/json; charset=utf-8');
+header('Content-Type: application/json; charset=UTF-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-require_once '../../config/database.php';
-require_once '../../config/config.php';
-require_once '../../includes/functions.php';
-require_once '../../config/cors.php';
+// Handle preflight
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit();
+}
 
+// Only allow POST
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
-    sendResponse(false, 'Method not allowed', null, 405);
+    http_response_code(405);
+    echo json_encode(['success' => false, 'message' => 'Method not allowed. Use POST.'], JSON_UNESCAPED_UNICODE);
+    exit();
 }
 
-// Get token
-$token = getBearerToken();
-
-if (!$token) {
-    sendResponse(false, 'ไม่พบ Token', null, 401);
-}
-
-// Verify token
-$payload = verifyJWT($token);
-
-if (!$payload) {
-    sendResponse(false, 'Token ไม่ถูกต้อง', null, 401);
-}
-
-// Get posted data
-$data = json_decode(file_get_contents("php://input"));
-
-// Validate required fields
-if (!isset($data->session_id)) {
-    sendResponse(false, 'กรุณาระบุ session_id', null, 400);
-}
-
-// Database connection
-$database = new Database();
-$db = $database->getConnection();
+error_reporting(E_ALL);
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
 
 try {
-    $db->beginTransaction();
+    // ============================================================================
+    // 1. AUTHENTICATE USER
+    // ============================================================================
+    require_once __DIR__ . '/../auth_middleware.php';
     
-    $sessionId = (int)$data->session_id;
-    $userId = $payload['user_id'];
-    $endTime = date('Y-m-d H:i:s');
-    $notes = isset($data->notes) ? sanitizeInput($data->notes) : null;
+    $user = AuthMiddleware::authenticate();
+    $user_id = $user['user_id'];
     
-    // Verify session ownership
-    $verifyQuery = "SELECT id FROM event_sessions 
-                    WHERE id = :session_id 
-                    AND user_id = :user_id 
-                    AND status = 'in_progress'";
+    // ============================================================================
+    // 2. GET INPUT
+    // ============================================================================
+    $json_input = file_get_contents('php://input');
+    $input = json_decode($json_input, true);
     
-    $stmtVerify = $db->prepare($verifyQuery);
-    $stmtVerify->bindParam(':session_id', $sessionId);
-    $stmtVerify->bindParam(':user_id', $userId);
-    $stmtVerify->execute();
-    
-    if ($stmtVerify->rowCount() === 0) {
-        $db->rollback();
-        sendResponse(false, 'ไม่พบรอบการตรวจหรือไม่มีสิทธิ์', null, 404);
+    if (json_last_error() !== JSON_ERROR_NONE) {
+        throw new Exception('Invalid JSON format');
     }
     
-    // Update session
-    $query = "UPDATE event_sessions 
-              SET status = 'completed',
-                  end_time = :end_time,
-                  notes = CONCAT(COALESCE(notes, ''), :notes),
-                  updated_at = NOW()
-              WHERE id = :session_id";
+    if (!isset($input['session_id'])) {
+        throw new Exception('กรุณาระบุ session_id');
+    }
     
-    $stmt = $db->prepare($query);
-    $stmt->bindParam(':end_time', $endTime);
-    $stmt->bindParam(':notes', $notes);
-    $stmt->bindParam(':session_id', $sessionId);
-    $stmt->execute();
+    $session_id = (int)$input['session_id'];
+    $notes = isset($input['notes']) ? trim($input['notes']) : null;
     
-    // Log activity
-    logActivity($db, $userId, 'COMPLETE_SESSION', 'event_sessions', $sessionId);
+    // ============================================================================
+    // 3. CONNECT DATABASE
+    // ============================================================================
+    $db = new PDO(
+        'mysql:host=localhost;dbname=nfc_event_system;charset=utf8mb4',
+        'root',
+        '',
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false
+        ]
+    );
     
-    $db->commit();
+    // ============================================================================
+    // 4. VERIFY SESSION
+    // ============================================================================
     
-    sendResponse(true, 'สิ้นสุดรอบการตรวจสำเร็จ', null, 200);
+    $verify_query = "SELECT id, session_code, status 
+                     FROM inspection_sessions 
+                     WHERE id = :session_id 
+                     AND inspector_id = :inspector_id 
+                     LIMIT 1";
+    
+    $verify_stmt = $db->prepare($verify_query);
+    $verify_stmt->execute([
+        ':session_id' => $session_id,
+        ':inspector_id' => $user_id
+    ]);
+    $session = $verify_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    if (!$session) {
+        throw new Exception('ไม่พบรอบการตรวจ หรือคุณไม่มีสิทธิ์เข้าถึง');
+    }
+    
+    if ($session['status'] !== 'in_progress') {
+        throw new Exception('รอบการตรวจนี้ปิดไปแล้ว');
+    }
+    
+    // ============================================================================
+    // 5. UPDATE SESSION
+    // ============================================================================
+    
+    $update_query = "UPDATE inspection_sessions 
+                     SET status = 'completed',
+                         completed_at = NOW(),
+                         notes = :notes
+                     WHERE id = :session_id";
+    
+    $update_stmt = $db->prepare($update_query);
+    $update_stmt->execute([
+        ':notes' => $notes,
+        ':session_id' => $session_id
+    ]);
+    
+    // ============================================================================
+    // 6. GET UPDATED SESSION
+    // ============================================================================
+    
+    $get_query = "SELECT 
+                    s.id,
+                    s.session_code,
+                    s.inspector_id,
+                    s.started_at,
+                    s.completed_at,
+                    s.status,
+                    s.notes,
+                    u.username,
+                    u.full_name
+                  FROM inspection_sessions s
+                  INNER JOIN users u ON s.inspector_id = u.id
+                  WHERE s.id = :session_id
+                  LIMIT 1";
+    
+    $get_stmt = $db->prepare($get_query);
+    $get_stmt->execute([':session_id' => $session_id]);
+    $updated_session = $get_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    // Convert data types
+    $updated_session['id'] = (int)$updated_session['id'];
+    $updated_session['inspector_id'] = (int)$updated_session['inspector_id'];
+    
+    // Get checkpoint count
+    $count_query = "SELECT COUNT(DISTINCT checkpoint_id) as completed 
+                    FROM checkpoint_logs 
+                    WHERE session_id = :session_id";
+    $count_stmt = $db->prepare($count_query);
+    $count_stmt->execute([':session_id' => $session_id]);
+    $count_result = $count_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    $updated_session['completed_checkpoints'] = (int)$count_result['completed'];
+    
+    // ============================================================================
+    // 7. SEND RESPONSE
+    // ============================================================================
+    
+    http_response_code(200);
+    echo json_encode([
+        'success' => true,
+        'message' => 'ปิดรอบการตรวจสำเร็จ',
+        'session' => $updated_session
+    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    
+    error_log("Session completed: {$session['session_code']} by user {$user['username']}");
     
 } catch (PDOException $e) {
-    $db->rollback();
-    sendResponse(false, 'เกิดข้อผิดพลาด: ' . $e->getMessage(), null, 500);
+    error_log("Database error in complete session: " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'message' => 'เกิดข้อผิดพลาดในการปิดรอบการตรวจ',
+        'error' => $e->getMessage()
+    ], JSON_UNESCAPED_UNICODE);
+    
+} catch (Exception $e) {
+    error_log("Error in complete session: " . $e->getMessage());
+    http_response_code(400);
+    echo json_encode([
+        'success' => false,
+        'message' => $e->getMessage()
+    ], JSON_UNESCAPED_UNICODE);
 }
+
+$db = null;
 ?>

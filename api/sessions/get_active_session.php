@@ -1,121 +1,172 @@
 <?php
 /**
- * Get Active Session API
- * GET /api/sessions/get_active_session.php
+ * Get Active Inspection Session
+ * ✅ ดึงข้อมูลรอบการตรวจที่กำลังดำเนินการ
  */
 
-header('Content-Type: application/json; charset=utf-8');
+header('Content-Type: application/json; charset=UTF-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
-require_once '../../config/database.php';
-require_once '../../config/config.php';
-require_once '../../includes/functions.php';
-require_once '../../config/cors.php';
+// Handle preflight
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit();
+}
 
+// Only allow GET
 if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
-    sendResponse(false, 'Method not allowed', null, 405);
+    http_response_code(405);
+    echo json_encode(['success' => false, 'message' => 'Method not allowed. Use GET.'], JSON_UNESCAPED_UNICODE);
+    exit();
 }
 
-// Get token
-$token = getBearerToken();
-
-if (!$token) {
-    sendResponse(false, 'ไม่พบ Token', null, 401);
-}
-
-// Verify token
-$payload = verifyJWT($token);
-
-if (!$payload) {
-    sendResponse(false, 'Token ไม่ถูกต้อง', null, 401);
-}
-
-// Database connection
-$database = new Database();
-$db = $database->getConnection();
+error_reporting(E_ALL);
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
 
 try {
-    $userId = $payload['user_id'];
+    // ============================================================================
+    // 1. AUTHENTICATE USER
+    // ============================================================================
+    require_once __DIR__ . '/../auth_middleware.php';
     
-    // Get active session
+    $user = AuthMiddleware::authenticate();
+    $user_id = $user['user_id'];
+    
+    // ============================================================================
+    // 2. CONNECT DATABASE
+    // ============================================================================
+    $db = new PDO(
+        'mysql:host=localhost;dbname=nfc_event_system;charset=utf8mb4',
+        'root',
+        '',
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false
+        ]
+    );
+    
+    // ============================================================================
+    // 3. GET ACTIVE SESSION
+    // ============================================================================
+    
     $query = "SELECT 
                 s.id,
                 s.session_code,
-                s.session_date,
-                s.start_time,
-                s.end_time,
-                s.total_checkpoints,
-                s.completed_checkpoints,
+                s.inspector_id,
+                s.started_at,
+                s.completed_at,
                 s.status,
                 s.notes,
-                u.full_name as user_name,
-                o.org_name as organization_name
-              FROM event_sessions s
-              LEFT JOIN users u ON s.user_id = u.id
-              LEFT JOIN organizations o ON s.organization_id = o.id
-              WHERE s.user_id = :user_id 
+                s.created_at,
+                u.username,
+                u.full_name
+              FROM inspection_sessions s
+              INNER JOIN users u ON s.inspector_id = u.id
+              WHERE s.inspector_id = :inspector_id 
               AND s.status = 'in_progress'
-              AND DATE(s.session_date) = CURDATE()
-              ORDER BY s.start_time DESC
+              ORDER BY s.started_at DESC
               LIMIT 1";
     
     $stmt = $db->prepare($query);
-    $stmt->bindParam(':user_id', $userId);
-    $stmt->execute();
-    
-    if ($stmt->rowCount() === 0) {
-        sendResponse(true, 'ไม่มีรอบการตรวจที่กำลังดำเนินการ', ['session' => null], 200);
-    }
-    
+    $stmt->execute([':inspector_id' => $user_id]);
     $session = $stmt->fetch(PDO::FETCH_ASSOC);
     
-    // Get completed checkpoints
-    $completedQuery = "SELECT 
-                        er.checkpoint_id,
-                        c.checkpoint_code,
-                        c.checkpoint_name,
-                        er.scan_time
-                       FROM event_records er
-                       LEFT JOIN checkpoints c ON er.checkpoint_id = c.id
-                       WHERE er.session_id = :session_id
-                       ORDER BY er.scan_time ASC";
-    
-    $stmtCompleted = $db->prepare($completedQuery);
-    $stmtCompleted->bindParam(':session_id', $session['id']);
-    $stmtCompleted->execute();
-    
-    $completedCheckpoints = [];
-    while ($row = $stmtCompleted->fetch(PDO::FETCH_ASSOC)) {
-        $completedCheckpoints[] = [
-            'checkpoint_id' => (int)$row['checkpoint_id'],
-            'checkpoint_code' => $row['checkpoint_code'],
-            'checkpoint_name' => $row['checkpoint_name'],
-            'scan_time' => $row['scan_time']
-        ];
+    if (!$session) {
+        // ไม่มีรอบการตรวจที่กำลังดำเนินการ
+        http_response_code(200);
+        echo json_encode([
+            'success' => true,
+            'message' => 'ไม่มีรอบการตรวจที่กำลังดำเนินการ',
+            'session' => null
+        ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+        exit();
     }
     
-    $responseData = [
-        'session' => [
-            'id' => (int)$session['id'],
-            'session_code' => $session['session_code'],
-            'session_date' => $session['session_date'],
-            'start_time' => $session['start_time'],
-            'end_time' => $session['end_time'],
-            'total_checkpoints' => (int)$session['total_checkpoints'],
-            'completed_checkpoints' => (int)$session['completed_checkpoints'],
-            'status' => $session['status'],
-            'notes' => $session['notes'],
-            'user_name' => $session['user_name'],
-            'organization_name' => $session['organization_name'],
-            'progress_percentage' => $session['total_checkpoints'] > 0 
-                ? round(($session['completed_checkpoints'] / $session['total_checkpoints']) * 100, 2)
-                : 0,
-            'completed_checkpoint_list' => $completedCheckpoints
-        ]
-    ];
+    // Convert data types
+    $session['id'] = (int)$session['id'];
+    $session['inspector_id'] = (int)$session['inspector_id'];
     
-    sendResponse(true, 'ดึงข้อมูลรอบการตรวจสำเร็จ', $responseData, 200);
+    // ============================================================================
+    // 4. GET CHECKPOINT STATISTICS
+    // ============================================================================
+    
+    // Total checkpoints
+    $total_query = "SELECT COUNT(*) as total FROM checkpoints WHERE status = 'active'";
+    $total_stmt = $db->prepare($total_query);
+    $total_stmt->execute();
+    $total_result = $total_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    // Completed checkpoints in this session
+    $completed_query = "SELECT COUNT(DISTINCT checkpoint_id) as completed 
+                        FROM checkpoint_logs 
+                        WHERE session_id = :session_id";
+    $completed_stmt = $db->prepare($completed_query);
+    $completed_stmt->execute([':session_id' => $session['id']]);
+    $completed_result = $completed_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    $session['total_checkpoints'] = (int)$total_result['total'];
+    $session['completed_checkpoints'] = (int)$completed_result['completed'];
+    
+    // ============================================================================
+    // 5. GET CHECKPOINT LOGS
+    // ============================================================================
+    
+    $logs_query = "SELECT 
+                    cl.id,
+                    cl.checkpoint_id,
+                    cl.checked_at,
+                    cl.notes,
+                    cl.photo_path,
+                    c.checkpoint_code,
+                    c.checkpoint_name
+                   FROM checkpoint_logs cl
+                   INNER JOIN checkpoints c ON cl.checkpoint_id = c.id
+                   WHERE cl.session_id = :session_id
+                   ORDER BY cl.checked_at DESC";
+    
+    $logs_stmt = $db->prepare($logs_query);
+    $logs_stmt->execute([':session_id' => $session['id']]);
+    $logs = $logs_stmt->fetchAll(PDO::FETCH_ASSOC);
+    
+    foreach ($logs as &$log) {
+        $log['id'] = (int)$log['id'];
+        $log['checkpoint_id'] = (int)$log['checkpoint_id'];
+    }
+    
+    $session['checkpoint_logs'] = $logs;
+    
+    // ============================================================================
+    // 6. SEND RESPONSE
+    // ============================================================================
+    
+    http_response_code(200);
+    echo json_encode([
+        'success' => true,
+        'message' => 'ดึงข้อมูลรอบการตรวจสำเร็จ',
+        'session' => $session
+    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
     
 } catch (PDOException $e) {
-    sendResponse(false, 'เกิดข้อผิดพลาด: ' . $e->getMessage(), null, 500);
+    error_log("Database error in get active session: " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'message' => 'เกิดข้อผิดพลาดในการดึงข้อมูล',
+        'error' => $e->getMessage()
+    ], JSON_UNESCAPED_UNICODE);
+    
+} catch (Exception $e) {
+    error_log("Error in get active session: " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'message' => $e->getMessage()
+    ], JSON_UNESCAPED_UNICODE);
 }
+
+$db = null;
 ?>

@@ -182,20 +182,28 @@ if (!function_exists('getRoleDisplayName')) {
  * @param string|null $details Additional details
  * @return bool Success status
  */
+
+
 if (!function_exists('logActivity')) {
     function logActivity($db, $userId, $action, $tableName = null, $recordId = null, $details = null) {
         try {
-            // Check if activity_logs table exists
-            $checkTable = $db->query("SHOW TABLES LIKE 'activity_logs'");
+            // Check if audit_logs table exists
+            $checkTable = $db->query("SHOW TABLES LIKE 'audit_logs'");
             if ($checkTable->rowCount() === 0) {
                 // Table doesn't exist, skip logging
                 return false;
             }
 
-            $query = "INSERT INTO activity_logs 
-                      (user_id, action, table_name, record_id, details, ip_address, user_agent, created_at) 
+            // [!code --] $query = "INSERT INTO activity_logs
+            // [!code --]           (user_id, action, table_name, record_id, details, ip_address, user_agent, created_at) 
+            // [!code --]           VALUES 
+            // [!code --]           (:user_id, :action, :table_name, :record_id, :details, :ip_address, :user_agent, NOW())";
+            
+            // [!code ++] แก้ไข: INSERT ลงตาราง audit_logs และใช้ชื่อคอลัมน์ที่ถูกต้อง (action_type, new_value)
+            $query = "INSERT INTO audit_logs 
+                      (user_id, action_type, table_name, record_id, new_value, ip_address, user_agent, created_at) 
                       VALUES 
-                      (:user_id, :action, :table_name, :record_id, :details, :ip_address, :user_agent, NOW())";
+                      (:user_id, :action_type, :table_name, :record_id, :new_value, :ip_address, :user_agent, NOW())";
             
             $stmt = $db->prepare($query);
             
@@ -203,10 +211,14 @@ if (!function_exists('logActivity')) {
             $userAgent = $_SERVER['HTTP_USER_AGENT'] ?? null;
             
             $stmt->bindParam(':user_id', $userId, PDO::PARAM_INT);
-            $stmt->bindParam(':action', $action, PDO::PARAM_STR);
+            // [!code --] $stmt->bindParam(':action', $action, PDO::PARAM_STR);
+            // [!code ++] $stmt->bindParam(':action_type', $action, PDO::PARAM_STR);
+            $stmt->bindParam(':action_type', $action, PDO::PARAM_STR);
             $stmt->bindParam(':table_name', $tableName, PDO::PARAM_STR);
             $stmt->bindParam(':record_id', $recordId, PDO::PARAM_INT);
-            $stmt->bindParam(':details', $details, PDO::PARAM_STR);
+            // [!code --] $stmt->bindParam(':details', $details, PDO::PARAM_STR);
+            // [!code ++] $stmt->bindParam(':new_value', $details, PDO::PARAM_STR);
+            $stmt->bindParam(':new_value', $details, PDO::PARAM_STR);
             $stmt->bindParam(':ip_address', $ipAddress, PDO::PARAM_STR);
             $stmt->bindParam(':user_agent', $userAgent, PDO::PARAM_STR);
             
@@ -218,6 +230,9 @@ if (!function_exists('logActivity')) {
         }
     }
 }
+
+// ... (ฟังก์ชันอื่นๆ เหมือนเดิม) ...
+
 
 /**
  * Get client IP address

@@ -1,232 +1,174 @@
 <?php
 /**
- * Get Checkpoints List API
+ * Get Checkpoints List (Simplified)
  */
 
-// Error reporting สำหรับ debug
-error_reporting(E_ALL);
-ini_set('display_errors', 0);
-ini_set('log_errors', 1);
-
-// Clear output buffer
-if (ob_get_level()) {
-    ob_end_clean();
-}
-
-// Set headers
 header('Content-Type: application/json; charset=UTF-8');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
+header('Access-Control-Allow-Headers: Content-Type, Authorization');
 
 // Handle preflight
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     http_response_code(200);
-    exit;
+    exit();
 }
 
-// Check method
+// Only allow GET
 if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
     http_response_code(405);
-    echo json_encode([
-        'success' => false,
-        'message' => 'Method not allowed'
-    ], JSON_UNESCAPED_UNICODE);
-    exit;
+    echo json_encode(['success' => false, 'message' => 'Method not allowed'], JSON_UNESCAPED_UNICODE);
+    exit();
 }
 
+// Error reporting
+error_reporting(E_ALL);
+ini_set('display_errors', 1); // เปิด display_errors เพื่อ debug
+ini_set('log_errors', 1);
+
 try {
-    // Include files
-    require_once __DIR__ . '/../../config/database.php';
-    require_once __DIR__ . '/../../utils/jwt_helper.php';
-    
-    // Debug: Log all headers
-    $allHeaders = getallheaders();
-    error_log('=== CHECKPOINT LIST DEBUG ===');
-    error_log('All Headers: ' . print_r($allHeaders, true));
-    error_log('Authorization Header: ' . ($allHeaders['Authorization'] ?? 'NOT FOUND'));
-    
-    // ตรวจสอบ Authorization header หลายรูปแบบ
-    $token = null;
-    
-    // วิธีที่ 1: จาก getallheaders()
-    if (function_exists('getallheaders')) {
-        $headers = getallheaders();
-        if (isset($headers['Authorization'])) {
-            $authHeader = $headers['Authorization'];
-            if (preg_match('/Bearer\s+(.*)$/i', $authHeader, $matches)) {
-                $token = $matches[1];
-            }
-        }
+    // ============================================================================
+    // 1. CHECK JWT HELPER EXISTS
+    // ============================================================================
+    $jwt_helper_path = __DIR__ . '/../jwt_helper.php';
+    if (!file_exists($jwt_helper_path)) {
+        throw new Exception("jwt_helper.php not found at: $jwt_helper_path");
     }
+    require_once $jwt_helper_path;
     
-    // วิธีที่ 2: จาก $_SERVER (สำหรับบาง web server)
-    if (!$token && isset($_SERVER['HTTP_AUTHORIZATION'])) {
-        $authHeader = $_SERVER['HTTP_AUTHORIZATION'];
-        if (preg_match('/Bearer\s+(.*)$/i', $authHeader, $matches)) {
-            $token = $matches[1];
-        }
+    // ============================================================================
+    // 2. CHECK AUTH MIDDLEWARE EXISTS
+    // ============================================================================
+    $auth_middleware_path = __DIR__ . '/../auth_middleware.php';
+    if (!file_exists($auth_middleware_path)) {
+        throw new Exception("auth_middleware.php not found at: $auth_middleware_path");
     }
+    require_once $auth_middleware_path;
     
-    // วิธีที่ 3: จาก apache_request_headers()
-    if (!$token && function_exists('apache_request_headers')) {
-        $headers = apache_request_headers();
-        if (isset($headers['Authorization'])) {
-            $authHeader = $headers['Authorization'];
-            if (preg_match('/Bearer\s+(.*)$/i', $authHeader, $matches)) {
-                $token = $matches[1];
-            }
-        }
-    }
+    // ============================================================================
+    // 3. AUTHENTICATE USER
+    // ============================================================================
+    $user = AuthMiddleware::authenticate();
     
-    error_log('Token found: ' . ($token ? 'YES' : 'NO'));
-    if ($token) {
-        error_log('Token preview: ' . substr($token, 0, 50) . '...');
-    }
+    // ============================================================================
+    // 4. CONNECT DATABASE
+    // ============================================================================
+    $db = new PDO(
+        'mysql:host=localhost;dbname=nfc_event_system;charset=utf8mb4',
+        'root',
+        '',
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false
+        ]
+    );
     
-    // ตรวจสอบว่าพบ Token หรือไม่
-    if (!$token) {
-        error_log('ERROR: No token found in any method');
-        http_response_code(401);
-        echo json_encode([
-            'success' => false,
-            'message' => 'ไม่พบ Token',
-            'debug' => [
-                'has_getallheaders' => function_exists('getallheaders'),
-                'has_apache_request_headers' => function_exists('apache_request_headers'),
-                'http_authorization' => isset($_SERVER['HTTP_AUTHORIZATION']),
-            ]
-        ], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
+    // ============================================================================
+    // 5. GET CHECKPOINTS
+    // ============================================================================
     
-    // Verify token
-    $decoded = JWTHelper::validateToken($token);
-    
-    if (!$decoded) {
-        error_log('ERROR: Token validation failed');
-        http_response_code(401);
-        echo json_encode([
-            'success' => false,
-            'message' => 'Token ไม่ถูกต้องหรือหมดอายุ'
-        ], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-    
-    // Check expiry
-    if (isset($decoded->exp) && $decoded->exp < time()) {
-        error_log('ERROR: Token expired');
-        http_response_code(401);
-        echo json_encode([
-            'success' => false,
-            'message' => 'Token หมดอายุ'
-        ], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-    
-    $user = $decoded->data;
-    error_log('User authenticated: ' . $user->username);
-    
-    // Connect database
-    $database = new Database();
-    $db = $database->getConnection();
-    
-    if (!$db) {
-        throw new Exception('ไม่สามารถเชื่อมต่อฐานข้อมูลได้');
-    }
-    
-    // Get organization_id from user
-    $organizationId = $user->organization_id ?? null;
-    
-    if (!$organizationId) {
-        throw new Exception('ไม่พบข้อมูล Organization');
-    }
-    
-    error_log('Loading checkpoints for organization: ' . $organizationId);
-    
-    // Query checkpoints
-    $query = "
-        SELECT 
-            c.id,
-            c.checkpoint_code,
-            c.checkpoint_name,
-            c.description,
-            c.location_detail,
-            c.sequence_order,
-            c.is_required,
-            c.require_photo,
-            c.status,
-            COUNT(DISTINCT n.id) as nfc_tag_count
-        FROM checkpoints c
-        LEFT JOIN nfc_tags n ON c.id = n.checkpoint_id AND n.status = 'active'
-        WHERE c.organization_id = :organization_id
-            AND c.status = 'active'
-        GROUP BY c.id
-        ORDER BY c.sequence_order ASC
-    ";
+    $query = "SELECT 
+                id,
+                checkpoint_code,
+                checkpoint_name,
+                description,
+                location_detail,
+                sequence_order,
+                is_required,
+                require_photo,
+                status,
+                created_at,
+                updated_at
+              FROM checkpoints
+              WHERE status = 'active'
+              ORDER BY sequence_order ASC";
     
     $stmt = $db->prepare($query);
-    $stmt->bindParam(':organization_id', $organizationId, PDO::PARAM_INT);
     $stmt->execute();
+    $checkpoints = $stmt->fetchAll(PDO::FETCH_ASSOC);
     
-    $checkpoints = [];
-    $requiredCount = 0;
-    $optionalCount = 0;
-    
-    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+    // Convert data types
+    foreach ($checkpoints as &$checkpoint) {
+        $checkpoint['id'] = (int)$checkpoint['id'];
+        $checkpoint['sequence_order'] = (int)$checkpoint['sequence_order'];
+        $checkpoint['is_required'] = (bool)$checkpoint['is_required'];
+        $checkpoint['require_photo'] = (bool)$checkpoint['require_photo'];
+        
         // Get NFC tags for this checkpoint
-        $tagQuery = "SELECT tag_uid FROM nfc_tags WHERE checkpoint_id = :checkpoint_id AND status = 'active' ORDER BY id";
-        $tagStmt = $db->prepare($tagQuery);
-        $tagStmt->execute([':checkpoint_id' => $row['id']]);
-        $tags = $tagStmt->fetchAll(PDO::FETCH_COLUMN);
-        
-        $checkpoint = [
-            'id' => (int)$row['id'],
-            'checkpoint_code' => $row['checkpoint_code'],
-            'checkpoint_name' => $row['checkpoint_name'],
-            'description' => $row['description'],
-            'location_detail' => $row['location_detail'],
-            'sequence_order' => (int)$row['sequence_order'],
-            'is_required' => (bool)$row['is_required'],
-            'require_photo' => (bool)$row['require_photo'],
-            'status' => $row['status'],
-            'nfc_tag_count' => (int)$row['nfc_tag_count'],
-            'nfc_tags' => $tags
-        ];
-        
-        $checkpoints[] = $checkpoint;
-        
-        if ($checkpoint['is_required']) {
-            $requiredCount++;
-        } else {
-            $optionalCount++;
+        try {
+            $nfc_query = "SELECT nfc_uid 
+                          FROM nfc_tags 
+                          WHERE checkpoint_id = :checkpoint_id 
+                          AND status = 'active'";
+            $nfc_stmt = $db->prepare($nfc_query);
+            $nfc_stmt->execute([':checkpoint_id' => $checkpoint['id']]);
+            $nfc_tags = $nfc_stmt->fetchAll(PDO::FETCH_COLUMN);
+            
+            $checkpoint['nfc_tags'] = $nfc_tags;
+            $checkpoint['nfc_tag_count'] = count($nfc_tags);
+        } catch (PDOException $e) {
+            // If nfc_tags table doesn't exist
+            $checkpoint['nfc_tags'] = [];
+            $checkpoint['nfc_tag_count'] = 0;
         }
     }
     
-    error_log('Checkpoints loaded: ' . count($checkpoints));
+    // ============================================================================
+    // 6. GET STATISTICS
+    // ============================================================================
     
-    // Response
+    $stats_query = "SELECT 
+                      COUNT(*) as total,
+                      SUM(CASE WHEN is_required = 1 THEN 1 ELSE 0 END) as required,
+                      SUM(CASE WHEN is_required = 0 THEN 1 ELSE 0 END) as optional
+                    FROM checkpoints
+                    WHERE status = 'active'";
+    
+    $stats_stmt = $db->prepare($stats_query);
+    $stats_stmt->execute();
+    $statistics = $stats_stmt->fetch(PDO::FETCH_ASSOC);
+    
+    $statistics['total'] = (int)$statistics['total'];
+    $statistics['required'] = (int)$statistics['required'];
+    $statistics['optional'] = (int)$statistics['optional'];
+    
+    // ============================================================================
+    // 7. SEND RESPONSE
+    // ============================================================================
+    
     http_response_code(200);
     echo json_encode([
         'success' => true,
         'message' => 'ดึงข้อมูลจุดตรวจสำเร็จ',
         'data' => [
             'checkpoints' => $checkpoints,
-            'statistics' => [
-                'total' => count($checkpoints),
-                'required' => $requiredCount,
-                'optional' => $optionalCount
-            ]
+            'statistics' => $statistics
         ]
     ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
     
-} catch (Exception $e) {
-    error_log('ERROR in list.php: ' . $e->getMessage());
-    error_log('Stack trace: ' . $e->getTraceAsString());
+    error_log("Checkpoints fetched successfully for user: " . $user['username']);
     
+} catch (PDOException $e) {
+    error_log("Database error in list checkpoints: " . $e->getMessage());
     http_response_code(500);
     echo json_encode([
         'success' => false,
-        'message' => 'เกิดข้อผิดพลาด: ' . $e->getMessage()
-    ], JSON_UNESCAPED_UNICODE);
+        'message' => 'เกิดข้อผิดพลาดในการดึงข้อมูล',
+        'error' => $e->getMessage(),
+        'code' => $e->getCode()
+    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    
+} catch (Exception $e) {
+    error_log("Error in list checkpoints: " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'message' => $e->getMessage(),
+        'file' => $e->getFile(),
+        'line' => $e->getLine()
+    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
 }
+
+$db = null;
+?>

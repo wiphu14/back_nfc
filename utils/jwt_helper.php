@@ -2,81 +2,116 @@
 /**
  * JWT Helper Class
  * 
- * Class สำหรับจัดการ JWT Token
+ * จัดการทุกอย่างเกี่ยวกับ JWT (JSON Web Token)
  */
 
-require_once __DIR__ . '/../vendor/autoload.php';
-
-use Firebase\JWT\JWT;
-use Firebase\JWT\Key;
-
 class JWTHelper {
-    // JWT Secret Key
-    private static $secret_key = 'your-secret-key-change-this-in-production-2024';
-    private static $algorithm = 'HS256';
-    private static $expiration_time = 86400; // 24 hours
-
     /**
      * Generate JWT Token
      * 
-     * @param array $data Data to encode in token
-     * @return string JWT token
+     * @param array $data - ข้อมูลที่ต้องการเข้ารหัสใน token
+     * @return string - JWT token
      */
     public static function generateToken($data) {
-        $issuedAt = time();
-        $expirationTime = $issuedAt + self::$expiration_time;
-        
-        $payload = [
-            'iat' => $issuedAt,
-            'exp' => $expirationTime,
+        $header = json_encode([
+            'typ' => 'JWT',
+            'alg' => 'HS256'
+        ]);
+
+        $payload = json_encode([
+            'iat' => time(),
+            'exp' => time() + JWT_EXPIRATION,
             'data' => $data
-        ];
+        ]);
+
+        // Encode Header
+        $base64UrlHeader = self::base64UrlEncode($header);
         
-        return JWT::encode($payload, self::$secret_key, self::$algorithm);
+        // Encode Payload
+        $base64UrlPayload = self::base64UrlEncode($payload);
+        
+        // Create Signature
+        $signature = hash_hmac(
+            'sha256',
+            $base64UrlHeader . "." . $base64UrlPayload,
+            JWT_SECRET_KEY,
+            true
+        );
+        
+        $base64UrlSignature = self::base64UrlEncode($signature);
+        
+        // Create JWT
+        $jwt = $base64UrlHeader . "." . $base64UrlPayload . "." . $base64UrlSignature;
+        
+        return $jwt;
     }
 
     /**
-     * Validate and Decode JWT Token
+     * Validate JWT Token
      * 
-     * @param string $token JWT token
-     * @return object|null Decoded data or null if invalid
+     * @param string $token - JWT token to validate
+     * @return object|false - Decoded payload or false if invalid
      */
     public static function validateToken($token) {
+        if (empty($token)) {
+            return false;
+        }
+
         try {
-            $decoded = JWT::decode($token, new Key(self::$secret_key, self::$algorithm));
-            return $decoded;
+            // Split the token
+            $tokenParts = explode('.', $token);
+            
+            if (count($tokenParts) !== 3) {
+                return false;
+            }
+
+            $header = base64_decode($tokenParts[0]);
+            $payload = base64_decode($tokenParts[1]);
+            $signatureProvided = $tokenParts[2];
+
+            // Verify signature
+            $base64UrlHeader = self::base64UrlEncode($header);
+            $base64UrlPayload = self::base64UrlEncode($payload);
+            
+            $signature = hash_hmac(
+                'sha256',
+                $base64UrlHeader . "." . $base64UrlPayload,
+                JWT_SECRET_KEY,
+                true
+            );
+            
+            $base64UrlSignature = self::base64UrlEncode($signature);
+
+            if ($base64UrlSignature !== $signatureProvided) {
+                return false;
+            }
+
+            // Decode payload
+            $payloadData = json_decode($payload);
+
+            // Check expiration
+            if (isset($payloadData->exp) && $payloadData->exp < time()) {
+                return false;
+            }
+
+            return $payloadData;
+            
         } catch (Exception $e) {
             error_log('JWT Validation Error: ' . $e->getMessage());
-            return null;
+            return false;
         }
     }
 
     /**
-     * Get Bearer Token from Authorization Header
+     * Get Bearer Token from request headers
      * 
-     * @return string|null JWT token or null if not found
+     * @return string|null
      */
     public static function getBearerToken() {
-        $headers = null;
+        $headers = self::getAuthorizationHeader();
         
-        if (function_exists('getallheaders')) {
-            $headers = getallheaders();
-        } else {
-            // Fallback for nginx
-            $headers = [];
-            foreach ($_SERVER as $name => $value) {
-                if (substr($name, 0, 5) == 'HTTP_') {
-                    $headers[str_replace(' ', '-', ucwords(strtolower(str_replace('_', ' ', substr($name, 5)))))] = $value;
-                }
-            }
-        }
-        
-        // Check Authorization header
-        if (isset($headers['Authorization'])) {
-            $authHeader = $headers['Authorization'];
-            
-            // Check "Bearer <token>" format
-            if (preg_match('/Bearer\s+(.*)$/i', $authHeader, $matches)) {
+        if (!empty($headers)) {
+            if (preg_match('/Bearer\s(\S+)/', $headers, $matches)) {
                 return $matches[1];
             }
         }
@@ -85,101 +120,134 @@ class JWTHelper {
     }
 
     /**
-     * Verify JWT Token and Return User Data
+     * Get Authorization Header
      * 
-     * @return array User data if success, error array if failed
+     * @return string|null
      */
-    public static function verifyToken() {
-        $token = self::getBearerToken();
+    public static function getAuthorizationHeader() {
+        $headers = null;
         
-        if (!$token) {
-            return [
-                'success' => false,
-                'message' => 'ไม่พบ Token',
-                'code' => 401
-            ];
+        if (isset($_SERVER['Authorization'])) {
+            $headers = trim($_SERVER["Authorization"]);
+        } else if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
+            $headers = trim($_SERVER["HTTP_AUTHORIZATION"]);
+        } else if (function_exists('apache_request_headers')) {
+            $requestHeaders = apache_request_headers();
+            $requestHeaders = array_combine(
+                array_map('ucwords', array_keys($requestHeaders)), 
+                array_values($requestHeaders)
+            );
+            
+            if (isset($requestHeaders['Authorization'])) {
+                $headers = trim($requestHeaders['Authorization']);
+            }
         }
         
-        $decoded = self::validateToken($token);
-        
-        if (!$decoded) {
-            return [
-                'success' => false,
-                'message' => 'Token ไม่ถูกต้องหรือหมดอายุ',
-                'code' => 401
-            ];
-        }
-        
-        // Check if token is expired
-        if (isset($decoded->exp) && $decoded->exp < time()) {
-            return [
-                'success' => false,
-                'message' => 'Token หมดอายุ',
-                'code' => 401
-            ];
-        }
-        
-        return [
-            'success' => true,
-            'data' => $decoded->data
-        ];
+        return $headers;
     }
 
     /**
-     * Require Authentication Middleware
-     * Exit with error if token is invalid
+     * Verify Token and return payload (alias for validateToken)
      * 
-     * @return object User data
+     * @return object|false
+     */
+    public static function verifyToken() {
+        $token = self::getBearerToken();
+        return self::validateToken($token);
+    }
+
+    /**
+     * Require authentication - exit if not authenticated
+     * 
+     * @return object - Decoded payload
      */
     public static function requireAuth() {
-        $verification = self::verifyToken();
+        $token = self::getBearerToken();
         
-        if (!$verification['success']) {
-            http_response_code($verification['code']);
+        if (!$token) {
+            http_response_code(401);
             echo json_encode([
                 'success' => false,
-                'message' => $verification['message']
+                'message' => 'ไม่พบ Token'
             ], JSON_UNESCAPED_UNICODE);
             exit;
         }
+
+        $payload = self::validateToken($token);
         
-        return $verification['data'];
+        if (!$payload) {
+            http_response_code(401);
+            echo json_encode([
+                'success' => false,
+                'message' => 'Token ไม่ถูกต้องหรือหมดอายุ'
+            ], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        return $payload;
     }
 
     /**
      * Check if user has specific role
      * 
-     * @param object $user User data
-     * @param array $allowedRoles Allowed roles
+     * @param object $user - User data from token
+     * @param array $allowedRoles - Array of allowed roles
      * @return bool
      */
     public static function hasRole($user, $allowedRoles) {
-        if (!isset($user->role)) {
+        if (!isset($user->data->role)) {
             return false;
         }
-        
-        return in_array($user->role, $allowedRoles);
+
+        if (!is_array($allowedRoles)) {
+            $allowedRoles = [$allowedRoles];
+        }
+
+        return in_array($user->data->role, $allowedRoles);
     }
 
     /**
-     * Require specific role
-     * Exit with error if user doesn't have permission
+     * Require specific role - exit if user doesn't have required role
      * 
-     * @param array $allowedRoles Allowed roles
-     * @return object User data
+     * @param array $allowedRoles - Array of allowed roles
+     * @return object - User data
      */
     public static function requireRole($allowedRoles) {
-        $user = self::requireAuth();
-        
-        if (!self::hasRole($user, $allowedRoles)) {
+        $payload = self::requireAuth();
+
+        if (!self::hasRole($payload, $allowedRoles)) {
             http_response_code(403);
             echo json_encode([
                 'success' => false,
-                'message' => 'คุณไม่มีสิทธิ์เข้าถึงข้อมูลนี้'
+                'message' => 'คุณไม่มีสิทธิ์เข้าถึง'
             ], JSON_UNESCAPED_UNICODE);
             exit;
         }
-        
-        return $user;
+
+        return $payload;
+    }
+
+    /**
+     * Base64 URL Encode
+     * 
+     * @param string $data
+     * @return string
+     */
+    private static function base64UrlEncode($data) {
+        $base64 = base64_encode($data);
+        $base64Url = strtr($base64, '+/', '-_');
+        return rtrim($base64Url, '=');
+    }
+
+    /**
+     * Base64 URL Decode
+     * 
+     * @param string $data
+     * @return string
+     */
+    private static function base64UrlDecode($data) {
+        $base64 = strtr($data, '-_', '+/');
+        return base64_decode($base64);
     }
 }
+?>
